@@ -1,4 +1,4 @@
-# [download link](https://github.com/tonyfcw1/SpotifyAdMuter/releases/download/1.2.1/SpotifyAdMuter.zip)
+# [Download Latest Release](https://github.com/tonyfcw1/SpotifyAdMuter/releases/latest/download/SpotifyAdMuter.zip)
 
 # SpotifyAdMuter
 lightweight app that mutes the Spotify app on Windows when there are advertisements
