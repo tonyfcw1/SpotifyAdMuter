@@ -1,242 +1,201 @@
-﻿using System.Diagnostics;
 using SpotifyAdMuter.Properties;
-using System.Runtime.InteropServices;
+using Timer = System.Windows.Forms.Timer;
 
-namespace SpotifyAdMuter
+namespace SpotifyAdMuter;
+
+public class Context : ApplicationContext
 {
-    public class Context : ApplicationContext
+    private readonly DiagnosticsForm _diagnostics = new();
+    private readonly NotifyIcon _icon = new() { Icon = Resources.UnmutedIcon, Text = "Waiting for Spotify" };
+    private readonly Timer _timer = new() { Interval = 100 };
+    private SpotifyPlaybackMonitor? _monitor;
+    private AppMuter? _audio;
+    private bool _autoMuted;
+    private bool _manualAdOverride;
+    private bool _closing;
+    private int _pending;
+    private string? _lastDecision;
+
+    public Context()
     {
-        private Process? _spotifyProcess;
-        private AppMuter? _spotifyMuter;
-        private string _spotifyWindowName = string.Empty;
-        private bool _isMuted = false;
-        private readonly NotifyIcon _notifyIcon;
-        private readonly System.Windows.Forms.Timer _timer;
-        private readonly DiagnosticsForm _diagnostics = new();
-        private readonly WinEventDelegate _winEventCallback;
-        private IntPtr _winEventHook;
-        private DateTime _nextAudioSessionLookup = DateTime.MinValue;
-
-        private const uint EventObjectNameChange = 0x800C;
-        private const uint WineventOutOfContext = 0x0000;
-        private const int ObjIdWindow = 0;
-
-        private Process? SpotifyProcess
-        {
-            get => _spotifyProcess;
-            set
-            {
-                _spotifyProcess = value;
-                Debug.WriteLine($"SpotifyProcess.Id = {value?.Id}");
-            }
-        }
-
-        private string SpotifyWindowName
-        {
-            get => _spotifyWindowName;
-            set
-            {
-                _spotifyWindowName = value;
-                Debug.WriteLine($"SpotifyWindowName = {value}");
-
-            }
-        }
-
-        public Context()
-        {
-            _winEventCallback = OnWinEvent;
-            _notifyIcon = new NotifyIcon()
-            {
-                Text = "unmuted",
-                Icon = Resources.UnmutedIcon,
-                ContextMenuStrip = new ContextMenuStrip()
-                {
-                    Items =
-                    {
-                        new ToolStripMenuItem("Diagnostics", null, ShowDiagnostics),
-                        new ToolStripMenuItem("Exit", null, Exit)
-                    }
-                },
-                Visible = true
-            };
-            _notifyIcon.MouseClick += NotifyIcon_MouseClick;
-            _winEventHook = SetWinEventHook(EventObjectNameChange, EventObjectNameChange,
-                IntPtr.Zero, _winEventCallback, 0, 0, WineventOutOfContext);
-            Log(_winEventHook == IntPtr.Zero
-                ? "Window-title event hook unavailable; using 2s polling fallback."
-                : "Monitor started; listening for window-title changes, 2s polling fallback.");
-            _timer = new System.Windows.Forms.Timer()
-            {
-                Interval = 2000,
-            };
-            _timer.Tick += Timer_Tick;
-            _timer.Start();
-        }
-
-        private void Timer_Tick(object? sender, EventArgs e)
-        {
-            if (SpotifyProcess == null)
-            {
-                MakeNewSpotifyProcess();
-                if (SpotifyProcess == null) return;
-            }
-            if (!SpotifyIsRunning())
-            {
-                Log("Spotify process exited.");
-                SpotifyProcess = null;
-                _spotifyMuter = null;
-                return;
-            }
-
-            if (_spotifyMuter == null && DateTime.UtcNow >= _nextAudioSessionLookup)
-            {
-                _nextAudioSessionLookup = DateTime.UtcNow.AddSeconds(1);
-                MakeNewSpotifyMuter();
-            }
-
-            UpdateMuteState("poll");
-        }
-
-        private void OnWinEvent(IntPtr hook, uint eventType, IntPtr hwnd, int objectId,
-            int childId, uint eventThread, uint eventTime)
-        {
-            try
-            {
-                if (hwnd == IntPtr.Zero || objectId != ObjIdWindow || childId != 0 || SpotifyProcess == null)
-                    return;
-
-                GetWindowThreadProcessId(hwnd, out uint processId);
-                if (processId == SpotifyProcess.Id)
-                    UpdateMuteState("title event");
-            }
-            catch (Exception ex)
-            {
-                Log($"Window-title event error: {ex.Message}");
-            }
-        }
-
-        private void ShowDiagnostics(object? sender, EventArgs e)
+        _icon.ContextMenuStrip = new ContextMenuStrip();
+        _icon.ContextMenuStrip.Items.Add("Diagnostics", null, (_, _) =>
         {
             _diagnostics.Show();
             _diagnostics.BringToFront();
+        });
+        _icon.ContextMenuStrip.Items.Add("Exit", null, (_, _) => ExitThread());
+        _icon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) RefreshState("manual", true);
+        };
+        _icon.Visible = true;
+        _timer.Tick += Tick;
+        _timer.Start();
+    }
+
+    private async void Tick(object? sender, EventArgs e)
+    {
+        if (_monitor != null)
+        {
+            RefreshState("poll");
+            return;
         }
 
-        private void NotifyIcon_MouseClick(object? sender, MouseEventArgs e)
+        _timer.Stop();
+        try
         {
-            if (e.Button == MouseButtons.Left)
+            // Create the dispatcher handle on the Forms thread before subscribing.
+            _ = _diagnostics.Handle;
+            _monitor = new SpotifyPlaybackMonitor(QueueRefresh);
+            await _monitor.StartAsync();
+            if (_closing) return;
+            Log("SMTC ready. Playing + next=False + prev=False => ad. Poll fallback: 2s.");
+            RefreshState("start");
+        }
+        catch (Exception ex)
+        {
+            Log($"SMTC unavailable: {ex.Message}");
+            ResetMonitor();
+        }
+        finally
+        {
+            if (!_closing)
             {
-                ToggleMute();
-                Log($"Manual mute toggle: {(_isMuted ? "muted" : "unmuted")}.");
+                _timer.Interval = 2000;
+                _timer.Start();
             }
         }
+    }
 
-        private void MakeNewSpotifyProcess()
+    private void QueueRefresh(string source)
+    {
+        if (Interlocked.Exchange(ref _pending, 1) != 0) return;
+        try
         {
-            SpotifyWindowName = string.Empty;
-            _nextAudioSessionLookup = DateTime.MinValue;
-            foreach (Process process in Process.GetProcessesByName("spotify"))
+            _diagnostics.BeginInvoke(() =>
             {
-                if (process.MainWindowTitle.Length != 0)
+                Interlocked.Exchange(ref _pending, 0);
+                if (!_closing) RefreshState(source);
+            });
+        }
+        catch (InvalidOperationException) { Interlocked.Exchange(ref _pending, 0); }
+    }
+
+    private void RefreshState(string source, bool manual = false)
+    {
+        Playback? playback = null;
+        try { playback = _monitor?.Read(); }
+        catch (Exception ex)
+        {
+            Log($"SMTC read failed: {ex.Message}");
+            ResetMonitor();
+        }
+
+        bool ad = playback?.IsAd == true;
+        if (!ad) _manualAdOverride = false;
+        string decision = playback?.ToString() ?? "No Spotify SMTC session => unknown";
+        if (decision != _lastDecision || source != "poll")
+            Log($"{source}: {decision}");
+        _lastDecision = decision;
+
+        try
+        {
+            if (_audio != null && !_audio.IsActive) Detach();
+            if (_audio == null && (playback != null || manual))
+            {
+                var candidate = new AppMuter();
+                if (candidate.IsActive)
                 {
-                    SpotifyProcess = process;
-                    Log($"Spotify found (PID {process.Id}).");
-                    return;
+                    _audio = candidate;
+                    Log($"Audio attached PID={candidate.ProcessId}, muted={candidate.GetMute()}.");
+                }
+                else
+                {
+                    candidate.Dispose();
+                    if (manual || _icon.Text != "Waiting for Spotify audio")
+                        Log("No active Spotify audio on default output.");
                 }
             }
-        }
-        private void MakeNewSpotifyMuter()
-        {
-            Debug.Assert(SpotifyProcess != null);
-            _spotifyMuter = new AppMuter(SpotifyProcess.Id);
-            if (!_spotifyMuter.IsActive())
+            if (_audio == null)
             {
-                _spotifyMuter = null;
-                Log("Spotify audio session not available yet; retrying shortly.");
-            }
-            else
-            {
-                _spotifyMuter.GetMute(out _isMuted);
-                SpotifyWindowName = string.Empty;
-                Log($"Audio session attached; initial mute state: {(_isMuted ? "muted" : "unmuted")}.");
-            }
-        }
-
-        private void UpdateMuteState(string source)
-        {
-            if (SpotifyProcess == null) return;
-
-            SpotifyProcess.Refresh();
-            string title = SpotifyProcess.MainWindowTitle;
-            if (SpotifyWindowName.Equals(title)) return;
-
-            SpotifyWindowName = title;
-            bool isAd = SpotifyIsPlayingAd();
-            Log($"{source}: title=\"{title}\"; classified={(isAd ? "ad" : "content")}; muted={_isMuted}.");
-            if (_spotifyMuter != null && isAd != _isMuted)
-            {
-                ToggleMute();
-                Log($"Mute changed to {(_isMuted ? "muted" : "unmuted")}.");
-            }
-        }
-        private bool SpotifyIsRunning()
-        {
-            if (SpotifyProcess == null)
-                return false;
-            SpotifyProcess.Refresh();
-            return !SpotifyProcess.HasExited;
-        }
-        private bool SpotifyIsPlayingAd()
-        {
-            return !SpotifyWindowName.Contains(" - ");
-        }
-        private const int NotifyIconTextMaxLength = 127;
-        private void ToggleMute()
-        {
-            _spotifyMuter?.SetMute(_isMuted ^= true);
-            if (_isMuted)
-            {
-                _notifyIcon.Text = ToSafeNotifyIconText($"muted \"{SpotifyWindowName}\"");
-                _notifyIcon.Icon = Resources.MutedIcon;
-            }
-            else
-            {
-                _notifyIcon.Text = ToSafeNotifyIconText($"unmuted \"{SpotifyWindowName}\"");
-                _notifyIcon.Icon = Resources.UnmutedIcon;
+                UpdateIcon(false, "Waiting for Spotify audio");
+                return;
             }
 
+            bool muted = _audio.GetMute();
+            if (manual)
+            {
+                muted = ApplyMute(!muted, "Manual");
+                _autoMuted = false;
+                _manualAdOverride = ad;
+            }
+            else if (ad && !_manualAdOverride && !muted)
+            {
+                muted = ApplyMute(true, "Ad");
+                _autoMuted = true;
+            }
+            else if (!ad && _autoMuted)
+            {
+                if (muted) muted = ApplyMute(false, "End automatic mute");
+                _autoMuted = false;
+            }
+            UpdateIcon(muted, $"{(muted ? "Muted" : "Unmuted")} | {decision}");
         }
-        private static string ToSafeNotifyIconText(string text)
+        catch (Exception ex)
         {
-            if (text == null) return string.Empty;
-            if (text.Length <= NotifyIconTextMaxLength) return text;
-            return text.Substring(0, NotifyIconTextMaxLength);
+            Log($"Audio failure 0x{ex.HResult:X8}: {ex.Message}");
+            Detach();
         }
-        void Exit(object? sender, EventArgs e)
+    }
+
+    private bool ApplyMute(bool mute, string reason)
+    {
+        _audio!.SetMute(mute);
+        Log($"{reason}: PID={_audio.ProcessId} verified muted={mute}.");
+        return mute;
+    }
+
+    private void Detach()
+    {
+        if (_audio == null) return;
+        try
         {
-            _spotifyMuter?.SetMute(false);
-            _timer.Stop();
-            if (_winEventHook != IntPtr.Zero) UnhookWinEvent(_winEventHook);
-            _notifyIcon.Visible = false;
-            Application.Exit();
+            if (_autoMuted) ApplyMute(false, "Release session");
         }
+        catch (Exception ex) { Log($"Could not restore volume: {ex.Message}"); }
+        _autoMuted = false;
+        _audio.Dispose();
+        _audio = null;
+        Log("Audio detached.");
+    }
 
-        private void Log(string message)
-        {
-            _diagnostics.AddEntry($"{DateTime.Now:HH:mm:ss.fff}  {message}");
-        }
+    private void ResetMonitor()
+    {
+        try { _monitor?.Dispose(); }
+        catch (Exception ex) { Log($"SMTC cleanup: {ex.Message}"); }
+        _monitor = null;
+    }
 
-        private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+    private void UpdateIcon(bool muted, string text)
+    {
+        text = text[..Math.Min(text.Length, 127)];
+        if (_icon.Text == text) return;
+        _icon.Icon = muted ? Resources.MutedIcon : Resources.UnmutedIcon;
+        _icon.Text = text;
+    }
 
-        [DllImport("user32.dll")]
-        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
-            WinEventDelegate pfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+    private void Log(string message) =>
+        _diagnostics.AddEntry($"{DateTime.Now:HH:mm:ss.fff}  {message}");
 
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint lpdwProcessId);
+    protected override void ExitThreadCore()
+    {
+        _closing = true;
+        _timer.Dispose();
+        ResetMonitor();
+        Detach();
+        _icon.Dispose();
+        _diagnostics.Dispose();
+        base.ExitThreadCore();
     }
 }

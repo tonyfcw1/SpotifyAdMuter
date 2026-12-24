@@ -9,18 +9,39 @@ using System.Runtime.InteropServices;
 
 namespace SpotifyAdMuter
 {
-    class AppMuter
+    class AppMuter : IDisposable
     {
-        private readonly ISimpleAudioVolume? _volumeController;
+        private readonly IAudioSessionControl2? _session;
+        public int ProcessId { get; }
 
-        public bool IsActive() { return _volumeController != null; }
+        public bool IsActive => _session != null && _session.GetState(out int state) >= 0 && state == 1;
 
-        public void SetMute(bool mute) { Debug.Assert(_volumeController != null); _volumeController.SetMute(mute, Guid.Empty); }
-
-        public void GetMute(out bool mute) { Debug.Assert(_volumeController != null); _volumeController.GetMute(out mute); }
-
-        public AppMuter(int pid)
+        public bool GetMute()
         {
+            Marshal.ThrowExceptionForHR(((ISimpleAudioVolume)_session!).GetMute(out bool mute));
+            return mute;
+        }
+
+        public void SetMute(bool mute)
+        {
+            Marshal.ThrowExceptionForHR(((ISimpleAudioVolume)_session!).SetMute(mute, IntPtr.Zero));
+            if (GetMute() != mute)
+                throw new InvalidOperationException($"Mute readback did not match requested value {mute}.");
+        }
+
+        public void Dispose()
+        {
+            if (_session != null) Marshal.ReleaseComObject(_session);
+        }
+
+        public AppMuter()
+        {
+            var pids = new HashSet<int>();
+            foreach (var process in Process.GetProcessesByName("Spotify"))
+            {
+                using (process) pids.Add(process.Id);
+            }
+            if (pids.Count == 0) return;
             // logic for constructing an ISimpleAudioVolume adapted from:
             // Eric Zhang:
             // lines 69-125 of https://github.com/Xeroday/Spotify-Ad-Blocker/blob/a985319dc6a626e16df7966c22562794c1053229/EZBlocker/EZBlocker/AudioUtils.cs#L69
@@ -34,16 +55,16 @@ namespace SpotifyAdMuter
             {
                 // get default device
                 deviceEnumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-                deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out speakers);
+                Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out speakers));
 
                 // get session manager
                 Guid IID_IAudioSessionManager2 = typeof(IAudioSessionManager2).GUID;
-                speakers.Activate(ref IID_IAudioSessionManager2, 0, IntPtr.Zero, out object o);
+                Marshal.ThrowExceptionForHR(speakers.Activate(ref IID_IAudioSessionManager2, 23, IntPtr.Zero, out object o));
                 sessionManager = (IAudioSessionManager2)o;
 
                 // get sessions
-                sessionManager.GetSessionEnumerator(out sessionEnumerator);
-                sessionEnumerator.GetCount(out int numSessions);
+                Marshal.ThrowExceptionForHR(sessionManager.GetSessionEnumerator(out sessionEnumerator));
+                Marshal.ThrowExceptionForHR(sessionEnumerator.GetCount(out int numSessions));
 
                 // get volume control
                 for (int i = 0; i < numSessions; i++)
@@ -51,21 +72,22 @@ namespace SpotifyAdMuter
                     IAudioSessionControl2? ctl = null;
                     try
                     {
-                        sessionEnumerator.GetSession(i, out ctl);
+                        Marshal.ThrowExceptionForHR(sessionEnumerator.GetSession(i, out ctl));
                         if (ctl == null)
                             continue;
 
                         // get and compare process id
-                        ctl.GetProcessId(out int ctlPid);
-                        if (pid == ctlPid)
+                        if (ctl.GetProcessId(out int ctlPid) < 0) continue;
+                        if (pids.Contains(ctlPid) && ctl.GetState(out int state) >= 0 && state == 1)
                         {
-                            _volumeController = ctl as ISimpleAudioVolume;
+                            _session = ctl;
+                            ProcessId = ctlPid;
                             break;
                         }
                     }
                     finally
                     {
-                        if (_volumeController == null && ctl != null)
+                        if (_session == null && ctl != null)
                             Marshal.ReleaseComObject(ctl);
                     }
                 }
@@ -90,7 +112,7 @@ namespace SpotifyAdMuter
         {
             [PreserveSig] int SetMasterVolume(float fLevel, Guid EventContext);
             [PreserveSig] int GetMasterVolume(out float pfLevel);
-            [PreserveSig] int SetMute(bool bMute, Guid EventContext);
+            [PreserveSig] int SetMute(bool bMute, IntPtr EventContext);
             [PreserveSig] int GetMute(out bool pbMute);
         }
 
@@ -133,7 +155,7 @@ namespace SpotifyAdMuter
         private interface IAudioSessionControl2
         {
             // IAudioSessionControl
-            [PreserveSig] int NotImpl0();
+            [PreserveSig] int GetState(out int state);
             [PreserveSig] int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
             [PreserveSig] int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, [MarshalAs(UnmanagedType.LPStruct)] Guid EventContext);
             [PreserveSig] int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
